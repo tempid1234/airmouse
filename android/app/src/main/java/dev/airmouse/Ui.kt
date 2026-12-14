@@ -124,7 +124,7 @@ class Ui(private val activity: Activity, private val actions: UiActions) {
             setPadding(kit.dp(24), kit.dp(28), kit.dp(24), kit.dp(12))
         }
         card.add(kit.label("Close AirMouse?", 22f, 800).apply { gravity = android.view.Gravity.CENTER }, w = MATCH)
-        val msg = if (connected) "Minimise keeps your computer connected.\nClose disconnects it." else "Minimise keeps AirMouse ready in the background."
+        val msg = if (connected) "Minimise keeps your computer connected, with a notification to disconnect.\nClose disconnects it." else "Minimise keeps AirMouse ready in the background."
         card.add(kit.label(msg, 14f, 400, kit.p.mut, lh = 1.4f).apply { gravity = android.view.Gravity.CENTER }, w = MATCH, mt = 10)
         card.add(kit.primaryButton("Minimise", compact = true) { dialog.dismiss(); onMinimise() }, w = MATCH, mt = 24)
         card.add(kit.secondaryButton("Close AirMouse") { dialog.dismiss(); onClose() }, w = MATCH, mt = 12)

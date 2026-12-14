@@ -25,6 +25,7 @@ data class Computer(
 
 data class UiState(
     val screen: Screen = Screen.ONBOARD,
+    val canAsk: Boolean = false,        // PERM: Android will still show the permission dialog (else only app settings can grant it)
     val dark: Boolean = false,
     val computerName: String = "",      // current / last computer
     val os: String = "macOS",           // shortcut set for the current computer
@@ -47,6 +48,7 @@ data class UiState(
     val clipButton: Boolean = true,     // Keyboard tab: type the phone's clipboard
     val remoteTab: Boolean = true,      // Remote tab: slides clicker + media remote
     val perComputer: Boolean = true,    // speeds, scroll, strip and top row remembered per computer
+    val volumeKeys: Boolean = true,     // phone volume buttons drive the computer (pad, keys, remote screens only)
     val bgReconnect: Boolean = true,    // keep retrying in the background after the computer drops
     val tapClick: Boolean = true,       // trackpad taps click
     val leftHanded: Boolean = false,    // LEFT / RIGHT buttons and the scroll strip mirrored
@@ -67,7 +69,7 @@ data class UiState(
 )
 
 interface UiActions {
-    /** allow, settings, keys, closeKeys, back, computers, help, pair, stopPair, noticePrimary, noticeSecondary */
+    /** allow, settings, keys, closeKeys, back, computers, help, pair, stopPair, noticePrimary, btSettings */
     fun nav(to: String)
     fun pick(address: String)
     fun setOs(os: String)
@@ -80,7 +82,7 @@ interface UiActions {
     fun setShortcuts(v: Boolean)
     fun setKeepAwake(v: Boolean)
     fun toggleMediaKey(group: String)  // show / hide a top-row button group
-    fun setFlag(key: String, v: Boolean) // "clipButton" | "remoteTab" | "perComputer" | "bgReconnect" | "fullScreen" | "tapClick" | "leftHanded"
+    fun setFlag(key: String, v: Boolean) // "clipButton" | "remoteTab" | "perComputer" | "bgReconnect" | "volumeKeys" | "fullScreen" | "tapClick" | "leftHanded"
     fun setOption(key: String, value: String) // "scrollSpeed" | "haptic" | "startScreen" | "layout" | "theme"
     fun typeClipboard()                // type the phone's clipboard on the computer (US layout characters)
     fun setRemoteMode(mode: String)    // "slides" | "media"

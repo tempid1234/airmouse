@@ -124,6 +124,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             keepAwake = prefs.getBoolean("keepAwake", true),
             clipButton = prefs.getBoolean("clipButton", true),
             remoteTab = prefs.getBoolean("remoteTab", true),
+            volumeKeys = prefs.getBoolean("volumeKeys", true),
             perComputer = prefs.getBoolean("perComputer", true),
             bgReconnect = prefs.getBoolean("bgReconnect", true),
             fullScreen = prefs.getBoolean("fullScreen", false),
@@ -140,7 +141,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         }
         if (intent?.getStringExtra(EXTRA_MODE) == "air" && gyro != null) inUse = Screen.AIR
-        if (hasPerms()) start() else go(if (prefs.getBoolean("askedPerms", false)) Screen.PERM else Screen.ONBOARD)
+        if (hasPerms()) start() else if (prefs.getBoolean("askedPerms", false)) goPerm() else go(Screen.ONBOARD)
     }
 
     // ---- Setup: permission → Bluetooth on → HID registration ----
@@ -153,8 +154,15 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        if (requestCode != REQ_PERMS) return // the notification request needs no follow-up
-        if (hasPerms()) start() else go(Screen.PERM)
+        if (requestCode == REQ_NOTIF && minimiseAfterAsk) { minimiseAfterAsk = false; moveTaskToBack(true) } // yes or no, the user asked to minimise
+        if (requestCode != REQ_PERMS) return
+        if (hasPerms()) start() else goPerm()
+    }
+
+    // Android shows its dialog again after one denial, and never after two ("don't ask again").
+    private fun goPerm() {
+        s = s.copy(canAsk = PERMS.any { shouldShowRequestPermissionRationale(it) })
+        go(Screen.PERM)
     }
 
     private fun start() {
@@ -257,11 +265,21 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT is granted before any computer can connect
     private fun keepAlive(device: BluetoothDevice) {
         KeepAlive.start(this, runCatching { device.name }.getOrNull())
-        // Android 13+: without this the service still runs, but its notification (with Disconnect) is hidden.
-        if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("askedNotif", false)) {
-            prefs.edit().putBoolean("askedNotif", true).apply()
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-        }
+    }
+
+    /**
+     * Android 13+: without notification access the service still runs, but its notification (with Disconnect) is hidden.
+     * Asked once, when the user taps Minimise (the reason is plain then), not as a prompt over a fresh connection.
+     */
+    private var minimiseAfterAsk = false
+
+    private fun minimise() {
+        val ask = Build.VERSION.SDK_INT >= 33 && host != null && !prefs.getBoolean("askedNotif", false) &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (!ask) { moveTaskToBack(true); return }
+        prefs.edit().putBoolean("askedNotif", true).apply()
+        minimiseAfterAsk = true
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
     }
 
     private fun savedHost() = prefs.getString("host", null)?.let { a -> adapter?.bondedDevices?.firstOrNull { it.address == a } }
@@ -282,7 +300,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private val countdown = object : Runnable {
         override fun run() {
             if (s.screen != Screen.PAIR) return
-            if (s.discoverableLeft <= 1) { pendingOs = null; return go(Screen.COMPUTERS) }
+            if (s.discoverableLeft <= 1) { pendingOs = null; toast("Pairing timed out. Tap Pair a new computer to try again"); return go(Screen.COMPUTERS) }
             s = s.copy(discoverableLeft = s.discoverableLeft - 1); refresh()
             handler.postDelayed(this, 1000)
         }
@@ -290,7 +308,11 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode != REQ_DISCOVER) return
-        if (resultCode <= 0) { pendingOs = null; return go(Screen.COMPUTERS) } // user said no
+        if (resultCode <= 0) { // user said no
+            pendingOs = null
+            toast("Pairing needs Bluetooth visible to your computer. Allow it to pair")
+            return go(Screen.COMPUTERS)
+        }
         s = s.copy(discoverableLeft = resultCode)       // granted duration in seconds
         handler.removeCallbacks(countdown); handler.postDelayed(countdown, 1000)
         refresh()
@@ -315,10 +337,11 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private fun refresh() {
         gestures.tapClick = s.tapClick
         gestures.scrollGain = scrollGain()
-        val saved = prefs.getString("host", null)
+        val saved = savedHost()?.address // null once the computer is unpaired, so no endless "Reconnecting"
         val name = host?.name ?: savedHost()?.name ?: ""
         val computers = adapter?.bondedDevices.orEmpty()
-            .filter { it.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER }
+            // Many Linux PCs never set a class (reads as MISC or none); hiding them would leave no way to connect.
+            .filter { it.bluetoothClass?.majorDeviceClass in COMPUTER_CLASSES }
             .map { d ->
                 val n = d.name ?: d.address
                 val status = when {
@@ -374,12 +397,13 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     override fun nav(to: String) {
         when (to) {
-            "allow", "noticeSecondary" -> askPerms()
+            "allow" -> askPerms()
             "noticePrimary" -> when (s.screen) {
-                Screen.PERM -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                Screen.PERM -> if (s.canAsk) askPerms() else startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
                 Screen.BT_OFF -> startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                 else -> finish()
             }
+            "btSettings" -> startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
             "settings" -> go(Screen.SETTINGS)
             "keys" -> go(Screen.KEYS)
             "closeKeys" -> go(inUse)
@@ -417,20 +441,23 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     private fun confirmClose() {
         if (closeDialog?.isShowing == true) return
-        closeDialog = ui.confirmClose(host != null, onMinimise = { moveTaskToBack(true) }, onClose = { finish() })
+        closeDialog = ui.confirmClose(host != null, onMinimise = { minimise() }, onClose = { finish() })
     }
 
     // Phone volume buttons change the computer's volume while AirMouse is open and connected.
+    // Only on the screens where the computer is being used, and only if Settings → Volume buttons allows it.
+    private fun volumeLive() = host != null && s.volumeKeys && (s.screen in IN_USE || s.screen == Screen.REMOTE)
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val usage = VOLUME_KEYS[keyCode]
-        if (usage == null || host == null) return super.onKeyDown(keyCode, event)
+        if (usage == null || !volumeLive()) return super.onKeyDown(keyCode, event)
         if (s.screen == Screen.REMOTE && s.remoteMode == "slides") slide(if (usage == Hid.VOL_UP) "next" else "prev") // up = next
         else media(usage)
         return true
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
-        if (keyCode in VOLUME_KEYS && host != null) true else super.onKeyUp(keyCode, event)
+        if (keyCode in VOLUME_KEYS && volumeLive()) true else super.onKeyUp(keyCode, event)
 
     override fun pick(address: String) {
         val device = adapter?.bondedDevices?.firstOrNull { it.address == address } ?: return
@@ -506,6 +533,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             "remoteTab" -> s.copy(remoteTab = v)
             "perComputer" -> s.copy(perComputer = v)
             "bgReconnect" -> s.copy(bgReconnect = v)
+            "volumeKeys" -> s.copy(volumeKeys = v)
             "fullScreen" -> s.copy(fullScreen = v)
             "tapClick" -> s.copy(tapClick = v)
             "leftHanded" -> s.copy(leftHanded = v)
@@ -530,15 +558,19 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     override fun typeClipboard() {
         if (host == null) return toast("Connect a computer first")
+        if (typing.isNotEmpty()) { handler.removeCallbacks(typer); typing = ""; return toast("Stopped typing") } // up to 60 s: let the user cancel
         val clip = getSystemService(android.content.ClipboardManager::class.java).primaryClip
-        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().replace("\r", "").take(CLIP_MAX)
-        if (text.isEmpty()) return toast("Phone clipboard is empty")
+        val full = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().replace("\r", "")
+        if (full.isEmpty()) return toast("Phone clipboard is empty")
+        val text = full.take(CLIP_MAX)
         val keep = text.filter { keyFor(it) != null }
         val skipped = text.length - keep.length
         handler.removeCallbacks(typer)
         typing = keep; typed = 0
         handler.post(typer)
-        toast("Typing ${keep.length} characters" + if (skipped > 0) " · $skipped not on a US keyboard skipped" else "")
+        toast("Typing ${keep.length} characters · tap again to stop" +
+            (if (skipped > 0) " · $skipped not on the ${LAYOUT_NAMES[s.layout] ?: "US"} keyboard skipped" else "") +
+            (if (full.length > CLIP_MAX) " · only the first $CLIP_MAX" else ""))
     }
 
     private fun toast(msg: String) = android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
@@ -608,6 +640,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         when (cmd) {
             "next" -> { key("→"); if (talkStart == 0L) timerTap() } // the first Next starts a stopped timer (not a paused one)
             "prev" -> key("←")
+            "blackHint" -> return toast("Hold Black to blank the slide") // no tick: nothing was sent
             "black" -> keyFor('b')?.let { (m, k) -> sendKeys(m, k) } // PowerPoint, Keynote, Slides: black screen
         }
         ui.tick()
@@ -616,6 +649,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private var pointing = false
     override fun point(down: Boolean) {
         if (pointing == down) return
+        if (down && gyro == null) return toast("This phone has no gyroscope, so Point is unavailable")
         pointing = down
         if (down) air.reset()
         updateSensors()
@@ -668,6 +702,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         when (which) {
             "pad" -> { inUse = Screen.PAD; prefs.edit().putString("mode", "pad").apply(); go(Screen.PAD) }
             "air" -> if (gyro != null) { inUse = Screen.AIR; prefs.edit().putString("mode", "air").apply(); go(Screen.AIR) }
+                else toast("This phone has no gyroscope, so Air mouse is unavailable")
             "keys" -> go(Screen.KEYS)
             "remote" -> go(Screen.REMOTE)
         }
@@ -877,6 +912,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             (50 + 50 * kotlin.math.ln(gain / def) / kotlin.math.ln(SPEED_RANGE)).roundToInt().coerceIn(0, 100)
         fun gainOf(pct: Int, def: Double) = def * SPEED_RANGE.pow((pct - 50) / 50.0)
         val PERMS = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+        val COMPUTER_CLASSES = setOf(BluetoothClass.Device.Major.COMPUTER, BluetoothClass.Device.Major.MISC, BluetoothClass.Device.Major.UNCATEGORIZED, null)
         val SETUP = setOf(Screen.ONBOARD, Screen.PERM, Screen.BT_OFF, Screen.UNSUPPORTED)
         val MOD_BITS = mapOf("ctrl" to Hid.CTRL, "shift" to Hid.SHIFT, "alt" to Hid.ALT, "meta" to Hid.GUI)
         val KEYS = mapOf(

@@ -43,7 +43,7 @@ private val PAD_HINTS = listOf("Tap · click", "Two fingers · scroll", "Two-fin
 private val PAD_HINTS_NO_TAP = listOf("Tap to click is off · use Left and Right", "Two fingers · scroll", "Three-finger swipe · switch desktops")
 private val SLIDES_LEGEND = listOf(
     "Point" to "hold and tilt to move the pointer",
-    "Black" to "blanks the slide, press again to return",
+    "Black" to "hold to blank the slide, hold again to return",
     "Volume buttons" to "up next, down previous",
 )
 private val MEDIA_LEGEND = listOf(
@@ -81,23 +81,30 @@ private val PAIR_STEPS = mapOf(
     "Linux" to "Settings → Bluetooth → %s, then in a terminal: bluetoothctl trust <phone address>",
 )
 
-private class Notice(val kicker: String, val heading: String, val body: String, val primary: String, val secondary: String?)
+private class Notice(val kicker: String, val heading: String, val body: String, val primary: String)
 
 private val NOTICES = mapOf(
     Screen.PERM to Notice(
         "Permission needed", "Allow Nearby devices to continue.",
         "AirMouse uses Bluetooth only to act as a mouse and keyboard. Android stopped asking, so turn it on in app settings.",
-        "Open app settings", "Ask again",
+        "Open app settings",
     ),
     Screen.BT_OFF to Notice(
         "Bluetooth off", "Bluetooth is off.",
-        "Turn it on and AirMouse reconnects to your last computer by itself.", "Turn on Bluetooth", null,
+        "Turn it on and AirMouse reconnects to your last computer by itself.", "Turn on Bluetooth",
     ),
     Screen.UNSUPPORTED to Notice(
         "Not supported", "This phone can’t act as a mouse.",
         "Its Android build doesn’t include the Bluetooth HID device profile (needs Android 9+, and some makers remove it). Nothing on the computer can change this.",
-        "Close AirMouse", null,
+        "Close AirMouse",
     ),
+)
+
+/** PERM after a single denial: Android shows its dialog again, so no trip to app settings. */
+private val PERM_AGAIN = Notice(
+    "Permission needed", "Allow Nearby devices to continue.",
+    "AirMouse uses Bluetooth only to act as a mouse and keyboard. Choose Allow when Android asks again.",
+    "Ask again",
 )
 
 private class Tab(val screen: Screen, val label: String, val desc: String, val tool: String)
@@ -181,7 +188,8 @@ class Builder(
 
     fun build(screen: Screen): View = when (screen) {
         Screen.ONBOARD -> onboard()
-        Screen.PERM, Screen.BT_OFF, Screen.UNSUPPORTED -> notice(NOTICES.getValue(screen))
+        Screen.PERM -> notice(NOTICES.getValue(screen), PERM_AGAIN)
+        Screen.BT_OFF, Screen.UNSUPPORTED -> notice(NOTICES.getValue(screen))
         Screen.PAIR -> pair()
         Screen.COMPUTERS -> computers()
         Screen.PAD, Screen.AIR, Screen.KEYS, Screen.REMOTE -> inUse(screen)
@@ -221,15 +229,22 @@ class Builder(
         add(k.primaryButton("Allow Bluetooth access", R.drawable.ic_arrow_right) { a.nav("allow") }, mt = 24)
     }
 
-    private fun notice(n: Notice): View = k.box(gravity = Gravity.CENTER_HORIZONTAL).apply {
+    /** [again], if given, replaces the text while [UiState.canAsk]. */
+    private fun notice(n: Notice, again: Notice? = null): View = k.box(gravity = Gravity.CENTER_HORIZONTAL).apply {
         setPadding(dp(24), dp(48), dp(24), dp(24))
         add(glyph(R.drawable.ic_alert, p.accInk, p.accT, 0), w = 72, h = 72, mt = 72)
         add(k.label(n.kicker, 12f, 800, p.accInk, em = 0.14f, caps = true).centered(), mt = 24)
         add(k.label(n.heading, 34f, 800, em = -0.02f, lh = 1.08f).centered(), mt = 12)
-        add(k.label(n.body, 16f, 400, p.mut, lh = 1.5f).centered().apply { maxWidth = dp(330) }, w = WRAP, mt = 16)
+        val body = k.label(n.body, 16f, 400, p.mut, lh = 1.5f).centered().apply { maxWidth = dp(330) }
+        add(body, w = WRAP, mt = 16)
         spacer()
-        n.secondary?.let { add(k.secondaryButton(it) { a.nav("noticeSecondary") }, mb = 12) }
-        add(k.primaryButton(n.primary) { a.nav("noticePrimary") })
+        val primary = k.primaryButton(n.primary) { a.nav("noticePrimary") }
+        add(primary)
+        if (again != null) bind { s ->
+            val t = if (s.canAsk) again else n
+            body.text = t.body
+            ((primary as ViewGroup).getChildAt(0) as TextView).text = t.primary
+        }
     }
 
     private fun osPicker(desc: String): View {
@@ -270,14 +285,18 @@ class Builder(
     }
 
     private fun computers(): View = k.box().apply {
-        val head = add(k.box(gravity = Gravity.CENTER_HORIZONTAL).apply { setPadding(dp(24), dp(32), dp(24), dp(20)) })
+        // Back is visible only once a computer exists; with none, Back would just close the app.
+        val back = add(k.iconButton(R.drawable.ic_back, "Back") { a.nav("back") }, w = 48, h = 48, ms = 4, mt = 4)
+        val head = add(k.box(gravity = Gravity.CENTER_HORIZONTAL).apply { setPadding(dp(24), dp(4), dp(24), dp(20)) })
         head.add(k.label("Computers", 28f, 800, em = -0.015f).centered())
         head.add(k.label("Paired with this phone. Phones and headphones are hidden.", 14f, 400, p.mut).centered(), mt = 6)
         addRule(p.ink)
         val list = k.box()
         add(ScrollView(k.ctx).apply { addView(list) }, h = 0, weight = 1f)
         val foot = add(k.box().apply { setPadding(dp(24), dp(12), dp(24), dp(24)) })
-        foot.add(k.label("Reconnects to the last computer on launch.", 13f, 400, p.mut).centered(), mb = 12)
+        foot.add(k.label("Reconnects to the last computer on launch.", 13f, 400, p.mut).centered(), mb = 4)
+        // Android has no public way to unpair, so this opens the system Bluetooth list where Forget lives.
+        val remove = foot.add(k.textButton("Remove a computer in Bluetooth settings", 14f, 12) { a.nav("btSettings") }, h = 48, mb = 4)
         foot.add(k.primaryButton("Pair a new computer", R.drawable.ic_plus) { a.nav("pair") })
         var shown: List<Computer>? = null
         bind { s ->
@@ -285,7 +304,13 @@ class Builder(
                 shown = s.computers
                 list.removeAllViews()
                 s.computers.forEach { list.addRow(computerRow(it)) }
+                if (s.computers.isEmpty()) list.add(
+                    k.label("No computers yet.\nTap Pair a new computer, then choose this phone in the computer's Bluetooth list.", 15f, 400, p.mut, lh = 1.5f).centered(),
+                    mt = 40, ms = 24, me = 24,
+                )
             }
+            back.visibility = if (s.computerName.isEmpty()) View.INVISIBLE else View.VISIBLE
+            remove.visibility = if (s.computers.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 
@@ -613,7 +638,9 @@ class Builder(
             true
         }
         row.addRule(p.rule)
-        row.add(remoteCell(R.drawable.ic_screen_off, "Black", 15f, "Black screen") { a.slide("black") }, w = 0, h = MATCH, weight = 1f)
+        // Blanking the room's screen is deliberate, so a tap only explains; hold to do it (TalkBack: its long-press action).
+        val black = row.add(remoteCell(R.drawable.ic_screen_off, "Black", 15f, "Black screen. Hold to blank the slide, hold again to return") { a.slide("blackHint") }, w = 0, h = MATCH, weight = 1f)
+        black.setOnLongClickListener { a.slide("black"); true }
         addRule(p.rule)
         add(legend(SLIDES_LEGEND).apply { setPadding(0, dp(10), 0, dp(14)) }) // same style as the Air mode legend
         bind { s ->
@@ -911,6 +938,7 @@ class Builder(
             toggleRow("Shortcut keys", "Keyboard tab: undo, cut, copy, paste, select all, find", onToggle = a::setShortcuts) { it.shortcuts }
             toggleRow("Clipboard button", "Keyboard tab: type what you copied on the phone", onToggle = { a.setFlag("clipButton", it) }) { it.clipButton }
             toggleRow("Remote tab", "Slides clicker and media remote", onToggle = { a.setFlag("remoteTab", it) }) { it.remoteTab }
+            toggleRow("Volume buttons", "While connected, the phone's volume keys control the computer. Off: they change the phone's volume", onToggle = { a.setFlag("volumeKeys", it) }) { it.volumeKeys }
             val selectTalk = choiceRow("Talk timer", "Slides remote. Vibrates at 2 minutes left and at time up", TALK_LABELS) { a.setTalkMinutes(TALK_MINUTES[it]) }
             bind { s -> selectTalk(TALK_MINUTES.indexOf(s.talkMinutes).coerceAtLeast(0)) }
         }
