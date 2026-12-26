@@ -21,11 +21,15 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.VolumeProvider
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -42,6 +46,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
     private lateinit var sensors: SensorManager
+    private lateinit var powerManager: PowerManager
     private lateinit var ui: Ui
     private var s = UiState()
 
@@ -69,10 +74,16 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private var failed: String? = null       // address the last attempt from the list could not reach: say so, don't just fall back
     private var pendingOs: String? = null    // OS picked on the Pair screen, saved once that computer connects
     private var buttons = 0
+    private var heldVolumeButtons = 0
     private var inUse = Screen.AIR           // PAD or AIR: where KEYS / SETTINGS / back return to (Air by default)
     private var fingers = 0
     private var lastGesture = "—"
     private var batteryPct = -1
+
+    // Screen-off air mouse state
+    private var screenOffAir = false
+    private var lastPausedMs = 0L
+    private var mediaSession: MediaSession? = null
 
     // Sticky broadcast: delivers the current level at once, then every change.
     private val batteryState = object : BroadcastReceiver() {
@@ -82,6 +93,28 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             if (level < 0 || scale <= 0) return
             val pct = level * 100 / scale
             if (pct != batteryPct) { batteryPct = pct; sendBattery() }
+        }
+    }
+
+    private val screenState = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    val justPaused = SystemClock.elapsedRealtime() - lastPausedMs < 1500L
+                    if ((resumed || justPaused) && host != null && s.screen == Screen.AIR) {
+                        screenOffAir = true
+                        updateScreenOffMode()
+                        updateSensors()
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (resumed) {
+                        screenOffAir = false
+                        updateScreenOffMode()
+                        updateSensors()
+                    }
+                }
+            }
         }
     }
 
@@ -100,6 +133,15 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("airmouse", MODE_PRIVATE)
         sensors = getSystemService(SensorManager::class.java)
+        powerManager = getSystemService(PowerManager::class.java)
+        KeepAlive.onStopRequested = {
+            handler.post {
+                screenOffAir = false
+                releaseVolumeButtons()
+                updateScreenOffMode()
+                updateSensors()
+            }
+        }
         val theme = prefs.getString("theme", "system") ?: "system"
         val haptic = prefs.getString("haptic", null) ?: if (prefs.getBoolean("haptics", true)) "light" else "off"
         val startScreen = prefs.getString("startScreen", "last") ?: "last"
@@ -135,7 +177,17 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         ui = Ui(this, this)
         setContentView(ui.root)
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(btState, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(btState, filter)
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(btState, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(screenState, screenFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(btState, filter)
+            registerReceiver(screenState, screenFilter)
+        }
         registerReceiver(batteryState, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
@@ -179,7 +231,11 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private val btState = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
-                BluetoothAdapter.STATE_OFF -> { host = null; hid = null; registered = false; registering = false; proxyPending = false; go(Screen.BT_OFF) }
+                BluetoothAdapter.STATE_OFF -> {
+                    host = null; hid = null; registered = false; registering = false; proxyPending = false
+                    heldVolumeButtons = 0; screenOffAir = false; updateScreenOffMode(); updateSensors()
+                    go(Screen.BT_OFF)
+                }
                 BluetoothAdapter.STATE_ON -> if (s.screen == Screen.BT_OFF) start()
             }
         }
@@ -193,7 +249,9 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
         // Bluetooth stack restarted: our registration is gone, so get a fresh proxy.
         override fun onServiceDisconnected(profile: Int) {
-            hid = null; host = null; registered = false; registering = false; refresh(); updateSensors()
+            hid = null; host = null; registered = false; registering = false
+            heldVolumeButtons = 0; screenOffAir = false; updateScreenOffMode()
+            refresh(); updateSensors()
             handler.postDelayed({ if (adapter?.isEnabled == true) start() }, 1000)
         }
     }
@@ -220,7 +278,12 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             this@MainActivity.registered = registered
             registering = false
             Log.i(TAG, "app registered=$registered plugged=${pluggedDevice?.address}")
-            if (!registered) { host = null; buttons = 0; KeepAlive.stop(this@MainActivity); refresh(); updateSensors() }
+            if (!registered) {
+                host = null; buttons = 0; heldVolumeButtons = 0; screenOffAir = false
+                updateScreenOffMode()
+                KeepAlive.stop(this@MainActivity)
+                refresh(); updateSensors()
+            }
             if (registered) {
                 (pluggedDevice ?: savedHost())?.let { hid?.connect(it) }
                 handler.removeCallbacks(reconnect); handler.postDelayed(reconnect, 3000)
@@ -252,7 +315,11 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (device.address == connecting) { failed = connecting; connecting = null } // never fall back silently
                     if (device == host && s.bgReconnect) KeepAlive.show(this@MainActivity, "AirMouse is reconnecting", "Waiting for ${device.name ?: "your computer"} · tries every 10 s in the background")
-                    if (device == host) { host = null; buttons = 0; ui.buzz(lost = true) }
+                    if (device == host) {
+                        host = null; buttons = 0; heldVolumeButtons = 0; screenOffAir = false
+                        updateScreenOffMode()
+                        ui.buzz(lost = true)
+                    }
                     handler.removeCallbacks(reconnect); handler.postDelayed(reconnect, 3000)
                 }
             }
@@ -325,6 +392,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         requestedOrientation = if (screen == Screen.AIR) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         if (screen != Screen.REMOTE) pointing = false // leaving mid-hold must not leave the gyro running
+        if (screen != Screen.AIR && screenOffAir) { screenOffAir = false; updateScreenOffMode() }
         s = s.copy(screen = screen, pointing = pointing)
         refresh()
         updateSensors()
@@ -444,20 +512,84 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         closeDialog = ui.confirmClose(host != null, onMinimise = { minimise() }, onClose = { finish() })
     }
 
-    // Phone volume buttons change the computer's volume while AirMouse is open and connected.
-    // Only on the screens where the computer is being used, and only if Settings → Volume buttons allows it.
+    // ---- Volume buttons: Volume Up = Left Click (hold to drag), Volume Down = Right Click ----
+
     private fun volumeLive() = host != null && s.volumeKeys && (s.screen in IN_USE || s.screen == Screen.REMOTE)
 
+    private fun releaseVolumeButtons() {
+        if (heldVolumeButtons == 0) return
+        val toRelease = heldVolumeButtons
+        heldVolumeButtons = 0
+        if ((toRelease and Hid.LEFT) != 0) button(Hid.LEFT, false)
+        if ((toRelease and Hid.RIGHT) != 0) button(Hid.RIGHT, false)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val usage = VOLUME_KEYS[keyCode]
-        if (usage == null || !volumeLive()) return super.onKeyDown(keyCode, event)
-        if (s.screen == Screen.REMOTE && s.remoteMode == "slides") slide(if (usage == Hid.VOL_UP) "next" else "prev") // up = next
-        else media(usage)
+        val bit = VOLUME_MOUSE_BUTTONS[keyCode]
+        if (bit == null || !volumeLive()) return super.onKeyDown(keyCode, event)
+        if (event.repeatCount == 0) {
+            heldVolumeButtons = heldVolumeButtons or bit
+            button(bit, true)
+        }
         return true
     }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
-        if (keyCode in VOLUME_KEYS && volumeLive()) true else super.onKeyUp(keyCode, event)
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        val bit = VOLUME_MOUSE_BUTTONS[keyCode]
+        if (bit == null) return super.onKeyUp(keyCode, event)
+        val wasHeld = (heldVolumeButtons and bit) != 0
+        if (!wasHeld && !volumeLive()) return super.onKeyUp(keyCode, event)
+        if (wasHeld) {
+            heldVolumeButtons = heldVolumeButtons and bit.inv()
+            button(bit, false)
+        }
+        return true
+    }
+
+    // ---- Screen-off wake lock + MediaSession volume click listener ----
+
+    private fun updateScreenOffMode() {
+        val active = screenOffAir && host != null && s.screen == Screen.AIR
+        if (!active) screenOffAir = false
+        KeepAlive.setWakeLock(this, active)
+        if (active) startScreenOffVolume() else stopScreenOffVolume()
+    }
+
+    private fun startScreenOffVolume() {
+        if (mediaSession != null || !s.volumeKeys) return
+        val session = MediaSession(this, "AirMouseClicks")
+        session.setCallback(object : MediaSession.Callback() {})
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setState(PlaybackState.STATE_PLAYING, 0L, 1f)
+                .setActions(PlaybackState.ACTION_PLAY_PAUSE)
+                .build()
+        )
+        val provider = object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
+            override fun onAdjustVolume(direction: Int) {
+                if (direction == 0) return
+                val bit = if (direction > 0) Hid.LEFT else Hid.RIGHT
+                handler.post {
+                    if (host == null || !screenOffAir) return@post
+                    button(bit, true)
+                    handler.postDelayed({ button(bit, false) }, 40L)
+                }
+            }
+        }
+        session.setPlaybackToRemote(provider)
+        session.isActive = true
+        mediaSession = session
+    }
+
+    private fun stopScreenOffVolume() {
+        mediaSession?.let {
+            runCatching {
+                it.isActive = false
+                it.release()
+            }
+        }
+        mediaSession = null
+    }
 
     override fun pick(address: String) {
         val device = adapter?.bondedDevices?.firstOrNull { it.address == address } ?: return
@@ -539,6 +671,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             "leftHanded" -> s.copy(leftHanded = v)
             else -> return
         }
+        if (key == "volumeKeys" && !v) { releaseVolumeButtons(); stopScreenOffVolume() }
         if (key == "perComputer") loadProfile()
         if (key == "remoteTab" && !v && s.screen == Screen.REMOTE) return go(inUse)
         refresh()
@@ -746,7 +879,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     }
 
     override fun button(bit: Int, down: Boolean) {
-        if (s.screen == Screen.AIR) air.freeze(SystemClock.elapsedRealtimeNanos())
+        if (down && s.screen == Screen.AIR) air.freeze(SystemClock.elapsedRealtimeNanos(), 65L)
         buttons = if (down) buttons or bit else buttons and bit.inv()
         send(buttons, 0, 0)
         if (down) ui.tick()
@@ -779,8 +912,8 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     // ---- HID output ----
 
-    // Bluetooth HID carries roughly one report per ~7.5–11 ms link slot; sending faster queues or drops
-    // reports (lost motion). Pure moves closer than MOVE_GAP_NS are summed and sent as one, so nothing is lost.
+    // Bluetooth HID carries ~65-90 reports/s cleanly on most laptops/TVs without queuing in the HCI buffer.
+    // Pure moves closer than MOVE_GAP_NS are summed and sent as one, so no motion is lost.
     private var pendX = 0
     private var pendY = 0
     private var lastSentNs = 0L
@@ -793,9 +926,14 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         val now = System.nanoTime()
         val moveOnly = wheel == 0 && pan == 0 && buttons == sentButtons
         if (moveOnly && now - lastSentNs < MOVE_GAP_NS) {
-            if (!flushQueued) { flushQueued = true; handler.postDelayed(flush, (MOVE_GAP_NS - (now - lastSentNs)) / 1_000_000 + 1) }
+            if (!flushQueued) {
+                flushQueued = true
+                val delayMs = ((MOVE_GAP_NS - (now - lastSentNs)) / 1_000_000L).coerceAtLeast(1L)
+                handler.postDelayed(flush, delayMs)
+            }
             return
         }
+        if (flushQueued) { handler.removeCallbacks(flush); flushQueued = false }
         hid?.sendReport(target, Hid.REPORT_ID, Hid.report(buttons, pendX, pendY, wheel, pan))
         pendX = 0; pendY = 0; lastSentNs = now; sentButtons = buttons
     }
@@ -821,15 +959,19 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         hid?.sendReport(target, Hid.KEYS_ID, Hid.keys(0))
     }
 
-    // ---- Air mode sensors: only while connected, on the Air screen, and visible ----
+    // ---- Air mode sensors: active while visible, or while screen-off air mode is running ----
 
     private fun updateSensors() {
-        val want = host != null && resumed && (s.screen == Screen.AIR || (s.screen == Screen.REMOTE && pointing))
+        val want = host != null && (
+            (resumed && (s.screen == Screen.AIR || (s.screen == Screen.REMOTE && pointing))) ||
+            (screenOffAir && s.screen == Screen.AIR)
+        )
         if (want == sensing) return
         sensing = want
         if (want) {
-            sensors.registerListener(this, gyro, 10_000)
-            gravity?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+            // 5,000 us = 200 Hz (fastest allowed without HIGH_SAMPLING_RATE_SENSORS); 0 = no batching delay.
+            sensors.registerListener(this, gyro, 5_000, 0)
+            gravity?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, 0) }
         } else {
             sensors.unregisterListener(this)
             lastGyroNs = 0L
@@ -846,7 +988,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         val dt = (event.timestamp - last) * 1e-9
         if (dt > 0.1) { air.reset(); return }
         val (dx, dy) = air.step(v[0], v[1], v[2], dt, event.timestamp)
-        if (s.screen == Screen.AIR && s.clutch && !airTaps.thumbDown) return // Hold to move: re-aim freely while the thumb is up
+        if (s.screen == Screen.AIR && s.clutch && !airTaps.thumbDown && !screenOffAir) return
         if (dx != 0 || dy != 0) send(buttons, dx, dy)
     }
 
@@ -862,6 +1004,8 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     override fun onResume() {
         super.onResume()
         resumed = true
+        screenOffAir = false
+        updateScreenOffMode()
         if (s.screen == Screen.PERM && hasPerms()) start()
         register()
         handler.removeCallbacks(reconnect); handler.post(reconnect)
@@ -871,14 +1015,24 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
 
     override fun onPause() {
         resumed = false
+        lastPausedMs = SystemClock.elapsedRealtime()
+        releaseVolumeButtons()
+        screenOffAir = !powerManager.isInteractive && host != null && s.screen == Screen.AIR
+        updateScreenOffMode()
         updateSensors()
         super.onPause()
     }
 
     override fun onDestroy() {
+        KeepAlive.onStopRequested = null
+        screenOffAir = false
+        releaseVolumeButtons()
+        stopScreenOffVolume()
+        KeepAlive.setWakeLock(this, false)
         closeDialog?.dismiss()
         KeepAlive.stop(this)
         unregisterReceiver(btState)
+        unregisterReceiver(screenState)
         unregisterReceiver(batteryState)
         sensors.unregisterListener(this)
         handler.removeCallbacksAndMessages(null)
@@ -894,10 +1048,10 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         const val REF_DENSITY = 3.5f   // display scale the gesture numbers were tuned on (S24 Ultra, 560 dpi)
         const val FULL_PAD_DP = 464f   // √(width × height) of the full portrait trackpad on that phone
         const val EXTRA_MODE = "mode"
-        const val MOVE_GAP_NS = 8_000_000L // ≤125 move reports/s: about what a Bluetooth HID link carries
+        const val MOVE_GAP_NS = 12_000_000L // ~83 move reports/s: prevents Bluetooth HCI queue buildup
         const val PAD_DEFAULT = 2.4    // trackpad gain shown as 50% (2x the first tuning; users asked for faster)
         val IN_USE = setOf(Screen.PAD, Screen.AIR, Screen.KEYS)
-        val VOLUME_KEYS = mapOf(KeyEvent.KEYCODE_VOLUME_UP to Hid.VOL_UP, KeyEvent.KEYCODE_VOLUME_DOWN to Hid.VOL_DOWN)
+        val VOLUME_MOUSE_BUTTONS = mapOf(KeyEvent.KEYCODE_VOLUME_UP to Hid.LEFT, KeyEvent.KEYCODE_VOLUME_DOWN to Hid.RIGHT)
         const val REGISTER_RETRIES = 3
         const val TYPE_GAP_MS = 12L   // per character when typing the clipboard: ~80 chars/s, well inside the HID link
         const val CLIP_MAX = 5000     // longest clipboard text typed in one go
