@@ -44,7 +44,7 @@ class Accumulator {
  */
 class AirPointer(
     var gain: Double = 900.0,          // counts per radian; calibration knob
-    minCutoff: Double = 0.8, beta: Double = 0.5, // 1€ knobs: lower minCutoff = less jitter, higher beta = less lag
+    minCutoff: Double = 4.5, beta: Double = 2.5, // Tuned for low latency while keeping steady hover
 ) {
     private val fx = OneEuro(minCutoff, beta)
     private val fy = OneEuro(minCutoff, beta)
@@ -58,8 +58,14 @@ class AirPointer(
         if (n > 1e-3) g = doubleArrayOf(x / n, y / n, z / n)
     }
 
-    /** Suppress motion briefly around a click so pressing doesn't drag the cursor. */
-    fun freeze(nowNs: Long, ms: Long = 150) { frozenUntilNs = nowNs + ms * 1_000_000 }
+    /** Suppress motion briefly on click press so pushing a button doesn't jerk the cursor. */
+    fun freeze(nowNs: Long, ms: Long = 65) { frozenUntilNs = nowNs + ms * 1_000_000 }
+
+    private fun deadzone(v: Double): Double = when {
+        v > GYRO_DEADZONE -> v - GYRO_DEADZONE
+        v < -GYRO_DEADZONE -> v + GYRO_DEADZONE
+        else -> 0.0
+    }
 
     /** ω in rad/s (device frame), dt in seconds. Returns (dx, dy) counts. */
     fun step(wx: Float, wy: Float, wz: Float, dt: Double, nowNs: Long): Pair<Int, Int> {
@@ -70,13 +76,13 @@ class AirPointer(
         val hn = sqrt(hx * hx + hy * hy + hz * hz)
         val pitch = if (hn > 1e-3) (wx * hx + wy * hy + wz * hz) / hn else wx.toDouble()
 
-        val vx = fx.filter(-yaw, dt)
-        val vy = fy.filter(-pitch, dt)
+        val vx = deadzone(fx.filter(-yaw, dt))
+        val vy = deadzone(fy.filter(-pitch, dt))
         if (nowNs < frozenUntilNs) return 0 to 0
         return ax.take(vx * gain * dt) to ay.take(vy * gain * dt)
     }
 
-    fun reset() { fx.reset(); fy.reset(); ax.reset(); ay.reset() }
+    fun reset() { fx.reset(); fy.reset(); ax.reset(); ay.reset(); frozenUntilNs = 0L }
 }
 
 /** Finger delta (px) → counts, with mild acceleration like a laptop trackpad. */
@@ -95,3 +101,4 @@ class TrackpadPointer(var gain: Double = 1.2, var accel: Double = 0.015) {
 }
 
 private const val FRAME_MS = 8.3 // one 120 Hz frame: the S24 Ultra rate the accel was tuned at
+private const val GYRO_DEADZONE = 0.004 // rad/s: filters stationary sensor noise without lag
