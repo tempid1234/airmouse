@@ -21,9 +21,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.media.VolumeProvider
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +48,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private lateinit var prefs: SharedPreferences
     private lateinit var sensors: SensorManager
     private lateinit var powerManager: PowerManager
+    private lateinit var audioManager: AudioManager
     private lateinit var ui: Ui
     private var s = UiState()
 
@@ -80,10 +82,14 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     private var lastGesture = "—"
     private var batteryPct = -1
 
-    // Screen-off air mouse state
+    // Screen-off air mouse & volume click state
     private var screenOffAir = false
     private var lastPausedMs = 0L
-    private var mediaSession: MediaSession? = null
+    private var silentTrack: AudioTrack? = null
+    private var savedMusicVol = -1
+    private var anchorVol = -1
+    private var ignoreVolUntilMs = 0L
+    private var lastScreenOffClickMs = 0L
 
     // Sticky broadcast: delivers the current level at once, then every change.
     private val batteryState = object : BroadcastReceiver() {
@@ -118,6 +124,27 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         }
     }
 
+    private val volumeState = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (!screenOffAir || !s.volumeKeys || host == null) return
+            val stream = i.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+            if (stream != AudioManager.STREAM_MUSIC) return
+            val newVol = i.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1)
+            val prevVol = i.getIntExtra("android.media.EXTRA_PREV_VOLUME_STREAM_VALUE", -1)
+            handleScreenOffVolumeChange(newVol, prevVol)
+        }
+    }
+
+    // Light backup check in case a phone ROM delays or suppresses VOLUME_CHANGED_ACTION while locked.
+    private val volPoll = object : Runnable {
+        override fun run() {
+            if (!screenOffAir || !s.volumeKeys || host == null || anchorVol < 0) return
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (cur != anchorVol) handleScreenOffVolumeChange(cur, anchorVol)
+            handler.postDelayed(this, 80L)
+        }
+    }
+
     private fun sendBattery() {
         val target = host ?: return
         if (batteryPct >= 0) hid?.sendReport(target, Hid.BATTERY_ID, Hid.battery(batteryPct))
@@ -134,6 +161,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         prefs = getSharedPreferences("airmouse", MODE_PRIVATE)
         sensors = getSystemService(SensorManager::class.java)
         powerManager = getSystemService(PowerManager::class.java)
+        audioManager = getSystemService(AudioManager::class.java)
         KeepAlive.onStopRequested = {
             handler.post {
                 screenOffAir = false
@@ -181,12 +209,15 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
+        val volumeFilter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(btState, filter, RECEIVER_NOT_EXPORTED)
             registerReceiver(screenState, screenFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(volumeState, volumeFilter, RECEIVER_EXPORTED)
         } else {
             registerReceiver(btState, filter)
             registerReceiver(screenState, screenFilter)
+            registerReceiver(volumeState, volumeFilter)
         }
         registerReceiver(batteryState, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         if (Build.VERSION.SDK_INT >= 33) {
@@ -546,7 +577,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         return true
     }
 
-    // ---- Screen-off wake lock + MediaSession volume click listener ----
+    // ---- Screen-off wake lock + silent AudioTrack volume click listener ----
 
     private fun updateScreenOffMode() {
         val active = screenOffAir && host != null && s.screen == Screen.AIR
@@ -556,39 +587,89 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
     }
 
     private fun startScreenOffVolume() {
-        if (mediaSession != null || !s.volumeKeys) return
-        val session = MediaSession(this, "AirMouseClicks")
-        session.setCallback(object : MediaSession.Callback() {})
-        session.setPlaybackState(
-            PlaybackState.Builder()
-                .setState(PlaybackState.STATE_PLAYING, 0L, 1f)
-                .setActions(PlaybackState.ACTION_PLAY_PAUSE)
-                .build()
-        )
-        val provider = object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
-            override fun onAdjustVolume(direction: Int) {
-                if (direction == 0) return
-                val bit = if (direction > 0) Hid.LEFT else Hid.RIGHT
-                handler.post {
-                    if (host == null || !screenOffAir) return@post
-                    button(bit, true)
-                    handler.postDelayed({ button(bit, false) }, 40L)
-                }
-            }
+        if (silentTrack != null || !s.volumeKeys) return
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val minVol = audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+        if (maxVol - minVol < 2) return
+
+        savedMusicVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        anchorVol = ((minVol + maxVol) / 2).coerceIn(minVol + 1, maxVol - 1)
+        if (savedMusicVol != anchorVol) {
+            ignoreVolUntilMs = SystemClock.elapsedRealtime() + 250L
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, anchorVol, 0) }
+        } else {
+            ignoreVolUntilMs = 0L
         }
-        session.setPlaybackToRemote(provider)
-        session.isActive = true
-        mediaSession = session
+
+        runCatching {
+            val sampleRate = 44100
+            val minBytes = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(8820)
+            val bufBytes = ((minBytes + 1) / 2) * 2
+            val frameCount = bufBytes / 2
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufBytes)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(ByteArray(bufBytes), 0, bufBytes)
+            track.setLoopPoints(0, frameCount, -1)
+            track.play()
+            silentTrack = track
+        }.onFailure {
+            Log.w(TAG, "silent AudioTrack failed", it)
+        }
+
+        handler.removeCallbacks(volPoll)
+        handler.postDelayed(volPoll, 120L)
     }
 
     private fun stopScreenOffVolume() {
-        mediaSession?.let {
+        handler.removeCallbacks(volPoll)
+        silentTrack?.let {
             runCatching {
-                it.isActive = false
+                it.pause()
+                it.stop()
                 it.release()
             }
         }
-        mediaSession = null
+        silentTrack = null
+        if (savedMusicVol >= 0) {
+            val restore = savedMusicVol
+            savedMusicVol = -1
+            anchorVol = -1
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restore, 0) }
+        } else {
+            anchorVol = -1
+        }
+    }
+
+    private fun handleScreenOffVolumeChange(newVol: Int, prevVol: Int) {
+        if (!screenOffAir || !s.volumeKeys || host == null) return
+        val anchor = anchorVol
+        if (anchor < 0 || newVol < 0 || newVol == anchor || newVol == prevVol) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < ignoreVolUntilMs || now - lastScreenOffClickMs < 90L) return
+        lastScreenOffClickMs = now
+        val bit = if (newVol > anchor) Hid.LEFT else Hid.RIGHT
+        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, anchor, 0) }
+        button(bit, true)
+        handler.postDelayed({ button(bit, false) }, 45L)
     }
 
     override fun pick(address: String) {
@@ -1033,6 +1114,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
         KeepAlive.stop(this)
         unregisterReceiver(btState)
         unregisterReceiver(screenState)
+        unregisterReceiver(volumeState)
         unregisterReceiver(batteryState)
         sensors.unregisterListener(this)
         handler.removeCallbacksAndMessages(null)
