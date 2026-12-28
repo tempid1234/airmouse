@@ -510,6 +510,8 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             "computers" -> go(Screen.COMPUTERS)
             "help" -> go(Screen.HELP)
             "pair" -> {
+                host?.let { hid?.disconnect(it) }
+                handler.removeCallbacks(reconnect)
                 pendingOs = null
                 s = s.copy(discoverableLeft = DISCOVERABLE_S)
                 go(Screen.PAIR)
@@ -1148,7 +1150,7 @@ class MainActivity : Activity(), SensorEventListener, UiActions {
             (50 + 50 * kotlin.math.ln(gain / def) / kotlin.math.ln(SPEED_RANGE)).roundToInt().coerceIn(0, 100)
         fun gainOf(pct: Int, def: Double) = def * SPEED_RANGE.pow((pct - 50) / 50.0)
         val PERMS = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
-        val COMPUTER_CLASSES = setOf(BluetoothClass.Device.Major.COMPUTER, BluetoothClass.Device.Major.MISC, BluetoothClass.Device.Major.UNCATEGORIZED, null)
+        val COMPUTER_CLASSES = setOf(BluetoothClass.Device.Major.COMPUTER, BluetoothClass.Device.Major.AUDIO_VIDEO, BluetoothClass.Device.Major.MISC, BluetoothClass.Device.Major.UNCATEGORIZED, null)
         val SETUP = setOf(Screen.ONBOARD, Screen.PERM, Screen.BT_OFF, Screen.UNSUPPORTED)
         val MOD_BITS = mapOf("ctrl" to Hid.CTRL, "shift" to Hid.SHIFT, "alt" to Hid.ALT, "meta" to Hid.GUI)
         val KEYS = mapOf(
